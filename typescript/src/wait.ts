@@ -62,8 +62,11 @@ export async function afterInProgress(
   sentAt: number,
   waitedMs: number,
   retryAfterMs: bigint | undefined,
+  answeredAt: number = performance.now(),
 ): Promise<void> {
-  if (performance.now() - sentAt < waitedMs / 2) {
+  // `answeredAt` is when the answer arrived, so work done between then and this
+  // call (such as an observer) cannot make a fast answer look like a long poll.
+  if (answeredAt - sentAt < waitedMs / 2) {
     const suggested = Number(retryAfterMs ?? 1000n);
     await sleep(Math.min(MAX_RETRY_MS, Math.max(MIN_RETRY_MS, suggested)));
   }

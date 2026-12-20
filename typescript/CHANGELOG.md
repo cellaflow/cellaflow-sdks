@@ -2,6 +2,19 @@
 
 All notable changes to the Cellaflow TypeScript SDK.
 
+## Unreleased
+
+### Added
+
+- **`onStatus` on `tool()` and `step()`, and the exported `StepArbitrationEvent`.** A synchronous
+  callback told `in_progress`, `acquired` or `cache_hit` as the engine answers a call, with
+  `stepName`, `sessionId` and the requested `sequence`. It adds no requests and changes no
+  request, retry or lease behaviour. The events are responses only: a short wait inside the
+  engine shows nothing, `in_progress` can repeat, and none of them says the body succeeded. When
+  `onStatus` is set, the lease is checked after `acquired` is reported, so a slow callback cannot
+  start the body under a lease already expired locally. Callback errors are ignored with a fixed
+  warning.
+
 ## 0.13.0
 
 ### Behaviour changes

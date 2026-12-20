@@ -24,7 +24,7 @@ export {
 } from "./idempotency.js";
 export type { DeriveKeyOptions } from "./idempotency.js";
 export { tool, step, DivergentStepError } from "./tool.js";
-export type { ToolOptions, LeasedTool } from "./tool.js";
+export type { ToolOptions, LeasedTool, StepArbitrationEvent } from "./tool.js";
 export { durableTools, toolSessionId, sessionCoordinationId } from "./durable.js";
 export type { DurableToolsOptions, DurableSession, ThreadRef } from "./durable.js";
 export {

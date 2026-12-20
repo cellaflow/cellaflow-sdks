@@ -612,6 +612,7 @@ Decorators for atomic units of execution within a workflow:
     scope: IdempotencyScope = IdempotencyScope.SCOPE_SESSION_WIDE,
     shared_on: Optional[Sequence[str]] = None,
     lease_ttl_ms: Optional[int] = None,
+    on_status: Optional[Callable[[StepArbitrationEvent], Any]] = None,
 )
 ```
 - **Idempotency Key Derivation**: Automatically builds a deterministic key using:
@@ -624,6 +625,7 @@ Decorators for atomic units of execution within a workflow:
 - **Lease Heartbeating**: Automatically runs background heartbeats (`RenewLease`) via daemon threads (sync) or asyncio tasks (async) to keep engine locks refreshed.
 - **Lock Release on Failure**: If an unhandled exception occurs, automatically releases the lease with `reason="TOOL_ERROR"`.
 - **Lease TTL**: `lease_ttl_ms` sets how long the call's lease lasts without a renewal. See [How long a step's lease lasts](#how-long-a-steps-lease-lasts).
+- **Status observer**: `on_status` reports what the engine answered. See [Observing a step's status](#observing-a-steps-status).
 
 > **A lease is only as durable as its session.** The key is derived from the session id, and
 > `@workflow` generates a fresh session per call unless you pass `_session_id` — so without a
@@ -650,6 +652,28 @@ with durable_tools(config, lease_ttl_ms=10_000):
 A shorter TTL means a faster takeover, and more renewals while a call runs. A holder that stops renewing for one TTL while its body still runs (a long garbage-collection pause, a process stopped by the OS, a lost connection to the engine) is taken over too, so set the TTL well above the longest pause a call can see. The TTL that decides a takeover is the holder's: a waiting caller's own `lease_ttl_ms` does not shorten it. A waiting caller waits in the engine, which grants it the lease as soon as it sees the lease lapse (it looks every 100 ms). The lease that records a call's shared result or failure in the session uses the TTL of that call, and is not renewed, so the TTL also bounds how long that one write may take.
 
 `lease_ttl_ms` must be a whole number of milliseconds, from 1000 (`MIN_LEASE_TTL_MS`) to 2^53 - 1 (`MAX_LEASE_TTL_MS`): a number outside that makes the decorator or `durable_tools` raise `ValueError`, and anything that is not an `int` raises `TypeError`, before anything connects. The engine's maximum lease lifetime (`CELLAFLOW_MAX_LEASE_LIFETIME_MS`, an hour by default) caps every lease, whatever is asked for. The TypeScript SDK's `ttlMs` works the same way, so agents in both languages can be configured alike.
+
+### Observing a step's status
+
+Pass `on_status` to `@step` or `@tool` to see what the engine answered, for instance to show that a call is waiting behind another worker:
+
+```python
+from cellaflow import StepArbitrationEvent, tool
+
+def show(event: StepArbitrationEvent) -> None:
+    print(event.status, event.step_name, event.sequence)
+
+@tool(on_status=show)
+def charge_card(order: str) -> str: ...
+```
+
+The callback is synchronous and receives a frozen `StepArbitrationEvent(status, step_name, session_id, sequence)`; `sequence` is the position the call requested. `status` is:
+
+- `"in_progress"`: the engine says another worker holds the call. Reported before the SDK waits and asks again, so it can repeat.
+- `"cache_hit"`: the engine has the result (a cached failure too). Reported before the response is decoded; the function does not run.
+- `"acquired"`: this call holds a confirmed, renewing lease. Reported just before the function runs.
+
+Nothing is reported for a result replayed from the session history, an error, a grant that could not be confirmed, or an answer the SDK does not know. There is no completion event, and a wait the engine served before returning a hit or grant is not visible. Keep the callback quick and do not call steps from it. An ordinary exception it raises is logged without its text and ignored, as is a failure of the logging itself. It must be synchronous: an `async def` function or callable object is rejected when decorating, and a native coroutine a callable returns anyway is closed unawaited with a logged warning. After `"acquired"` the lease is checked again, so a callback that takes long enough to lose the lease stops the function from running (`LeaseLostError`). It sends no extra requests and does not change arbitration or retries.
 
 ### Checking the lease inside a step
 

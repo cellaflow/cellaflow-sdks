@@ -41,7 +41,42 @@ export class DivergentStepError extends Error {
   }
 }
 
+/**
+ * What one engine answer showed about a call, as seen by `onStatus`. Built from
+ * answers the call already received; it costs no request.
+ */
+export interface StepArbitrationEvent {
+  /**
+   * `in_progress`: the engine answered that another worker holds the call
+   * (may repeat while this call waits). `acquired`: this call holds a lease
+   * that survived the late-grant checks, and the body is about to run.
+   * `cache_hit`: the engine answered with a recorded result; the body will not run.
+   */
+  readonly status: "in_progress" | "acquired" | "cache_hit";
+  /** The tool's name. */
+  readonly stepName: string;
+  /** The session the call runs in. */
+  readonly sessionId: string;
+  /** The sequence this call requested from the engine. */
+  readonly sequence: number;
+}
+
 export interface ToolOptions {
+  /**
+   * Observes how the engine answered this call: `in_progress`, `acquired`, or
+   * `cache_hit`. Called synchronously; it must be fast and must not re-enter
+   * the SDK (do not call tools from it). An exception it throws is swallowed
+   * with a fixed warning; a promise it returns is not awaited and its
+   * rejection is consumed.
+   *
+   * These are responses only. A short wait inside the engine shows no event,
+   * `in_progress` may repeat, and none of them says the call's body succeeded.
+   * No event is reported for a local replay, a grant the call could not confirm
+   * and handed back, a failed request, or an answer this SDK does not know.
+   * When set, the lease is checked after `acquired` is reported, so a slow
+   * callback cannot let the body start under a lease already expired locally.
+   */
+  onStatus?: (event: StepArbitrationEvent) => void;
   /**
    * Overrides key derivation entirely. Supply this when the operation's identity
    * is a business fact you already have, such as `charge:${orderId}`.
@@ -130,6 +165,7 @@ export function tool<A extends unknown[], R>(
     agentId = "default",
     scope = IdempotencyScope.SESSION_WIDE,
     sharedOn,
+    onStatus,
   } = options;
 
   const toolName = options.toolName ?? fn.name;
@@ -154,6 +190,24 @@ export function tool<A extends unknown[], R>(
     );
   }
   const ttlMs = checkLeaseTtlMs(options.ttlMs, `tool '${toolName}'`);
+  if (onStatus !== undefined && typeof onStatus !== "function") {
+    throw new TypeError(`tool '${toolName}': onStatus must be a function.`);
+  }
+  const emitStatus = (status: StepArbitrationEvent["status"], sessionId: string, sequence: number) => {
+    if (!onStatus) return;
+    try {
+      const out: unknown = onStatus(Object.freeze({ status, stepName: toolName, sessionId, sequence }));
+      if (out && typeof (out as { then?: unknown }).then === "function") {
+        (out as PromiseLike<unknown>).then(undefined, () => {});
+      }
+    } catch {
+      try {
+        console.warn("cellaflow: an onStatus callback threw; the error was ignored.");
+      } catch {
+        // A failing logger must not replace the observer's outcome or change the lease.
+      }
+    }
+  };
 
   /**
    * Runs one call. `callCoordination` is this call's own coordination id, already
@@ -334,6 +388,7 @@ export function tool<A extends unknown[], R>(
       unanswered = 0;
 
       if (resp.status === CacheStatus.HIT) {
+        emitStatus("cache_hit", ctx.sessionId, seq);
         // A hit returns without executing. When nothing is recorded at `seq` yet,
         // the result is recorded there before the next step runs, so the history
         // matches the work. The context decides which.
@@ -357,7 +412,9 @@ export function tool<A extends unknown[], R>(
       }
 
       if (resp.status === CacheStatus.IN_PROGRESS) {
-        await afterInProgress(acquiredSentAt, ENGINE_WAIT_MS, resp.retryAfterMs);
+        const answeredAt = performance.now();
+        emitStatus("in_progress", ctx.sessionId, seq);
+        await afterInProgress(acquiredSentAt, ENGINE_WAIT_MS, resp.retryAfterMs, answeredAt);
         continue;
       }
 
@@ -501,6 +558,11 @@ export function tool<A extends unknown[], R>(
     };
 
     try {
+      if (handle) {
+        emitStatus("acquired", ctx.sessionId, seq);
+        // A slow observer may have outlived the lease: judge it before the body.
+        if (onStatus) handle.check();
+      }
       const body = () => fn(...args);
       // Without a lease of its own (an answer this SDK does not know), no
       // enclosing lease reaches the body either, so its key cannot be
