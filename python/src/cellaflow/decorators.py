@@ -20,7 +20,11 @@ from typing import (
 
 import grpc
 
-from cellaflow.client import CellaflowClient, _check_api_key_argument
+from cellaflow.client import (
+    CellaflowClient,
+    _check_api_key_argument,
+    _start_session_or_close,
+)
 from cellaflow.context import (
     _RETRYABLE_CODES,
     WorkflowContext,
@@ -84,7 +88,8 @@ def workflow(
             )
 
             client = CellaflowClient(target=target, secure=secure, api_key=api_key)
-            resp = client.start_session(
+            resp = _start_session_or_close(
+                client,
                 workflow_id=func.__name__,
                 version=version,
                 session_id=session_id,
@@ -151,7 +156,8 @@ def workflow(
             )
 
             client = CellaflowClient(target=target, secure=secure, api_key=api_key)
-            resp = client.start_session(
+            resp = _start_session_or_close(
+                client,
                 workflow_id=func.__name__,
                 version=version,
                 session_id=session_id,

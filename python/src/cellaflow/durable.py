@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import Any, Iterator, Optional, cast
 
-from cellaflow.client import CellaflowClient
+from cellaflow.client import CellaflowClient, _start_session_or_close
 from cellaflow.idempotency import normalize_coordination_id
 from cellaflow.lease import check_lease_ttl_ms
 
@@ -169,7 +169,8 @@ def durable_tools(
     coordination_id = normalize_coordination_id(coordination_id)
 
     client = CellaflowClient(target=target, secure=secure, api_key=api_key)
-    resp = client.start_session(
+    resp = _start_session_or_close(
+        client,
         workflow_id=workflow_id,
         version=version,
         session_id=session_id,
