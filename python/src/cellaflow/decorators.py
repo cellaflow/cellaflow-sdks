@@ -6,10 +6,12 @@ import concurrent.futures
 import time
 import threading
 import logging
+from dataclasses import dataclass
 from typing import (
     Any,
     Callable,
     Dict,
+    Literal,
     NoReturn,
     Optional,
     Sequence,
@@ -1044,6 +1046,70 @@ def _resend_commit(
     return True
 
 
+@dataclass(frozen=True)
+class StepArbitrationEvent:
+    """What the engine answered for one step call, passed to `on_status`.
+
+    `status` is "in_progress" (another worker holds the call), "acquired" (this
+    call holds the lease and its function is about to run) or "cache_hit" (the
+    engine already has the result). `sequence` is the position this call
+    requested, as sent to the engine, not necessarily where a hit is recorded.
+    """
+
+    status: Literal["in_progress", "acquired", "cache_hit"]
+    step_name: str
+    session_id: str
+    sequence: int
+
+
+def _check_on_status(on_status: Any) -> None:
+    if on_status is None:
+        return
+    if not callable(on_status):
+        raise TypeError("on_status must be callable")
+    if inspect.iscoroutinefunction(on_status) or inspect.iscoroutinefunction(
+        getattr(on_status, "__call__", None)
+    ):
+        raise TypeError("on_status must be a synchronous callable")
+
+
+def _observe_status(
+    on_status: Optional[Callable[[StepArbitrationEvent], Any]],
+    status: Literal["in_progress", "acquired", "cache_hit"],
+    name: str,
+    session_id: str,
+    sequence: int,
+) -> None:
+    """Calls the step's observer. An ordinary exception from it is logged and
+    dropped, as is a failure of the logging itself; a BaseException (Ctrl-C,
+    cancellation, SystemExit) propagates. A native coroutine it returns is
+    closed unawaited: only synchronous callables are supported."""
+    if on_status is None:
+        return
+    try:
+        returned = on_status(StepArbitrationEvent(status, name, session_id, sequence))
+        if inspect.iscoroutine(returned):
+            returned.close()
+            _log_observer_problem(
+                "Cellaflow: on_status for step %r returned a coroutine; it was "
+                "closed unawaited. on_status must be synchronous.",
+                name,
+            )
+    except Exception:
+        _log_observer_problem(
+            "Cellaflow: on_status for step %r raised an exception; ignored.", name
+        )
+
+
+def _log_observer_problem(message: str, name: str) -> None:
+    # A broken user logger or handler must not fail the step either. Fixed
+    # message: the callback's own exception text may hold secrets.
+    try:
+        logger.warning(message, name)
+    except Exception:
+        pass
+
+
 def _take_hit(
     ctx: WorkflowContext,
     resp: Any,
@@ -1140,6 +1206,7 @@ def step(
     scope: IdempotencyScope = IdempotencyScope.SCOPE_SESSION_WIDE,
     shared_on: Optional[Sequence[str]] = None,
     lease_ttl_ms: Optional[int] = None,
+    on_status: Optional[Callable[[StepArbitrationEvent], Any]] = None,
 ) -> Any:
     """Records a function's result as a step of the running workflow.
 
@@ -1154,7 +1221,24 @@ def step(
     (1000), at most `MAX_LEASE_TTL_MS` (2^53 - 1) and an `int`, or the decorator
     raises `ValueError` (or `TypeError`); the engine's maximum lease lifetime
     caps it.
+
+    `on_status` is an optional synchronous callback, called with a
+    `StepArbitrationEvent` for each engine answer this call observes:
+    "in_progress" (before any backoff), "cache_hit" (before the cached response
+    is decoded, failures included) and "acquired" (once the lease is confirmed
+    and renewing, just before the function runs). Nothing is emitted for
+    replays from history, errors, an unconfirmed grant or an unknown answer.
+    Keep it quick and non-reentrant. It must be synchronous: an `async def`
+    function or callable object is rejected when decorating, and a native
+    coroutine a callable returns anyway is closed unawaited with a warning
+    (other awaitables are not supported). An ordinary exception from it is
+    logged without its text and ignored, as is a failure of the logging. After
+    "acquired" the lease is checked again, so a slow callback
+    that lets it lapse fails the step before the function runs. It cannot see a
+    wait the engine served before returning a hit or grant, there is no
+    completion event, and a status can repeat.
     """
+    _check_on_status(on_status)
     if func is None:
         return functools.partial(
             step,
@@ -1164,6 +1248,7 @@ def step(
             scope=scope,
             shared_on=shared_on,
             lease_ttl_ms=lease_ttl_ms,
+            on_status=on_status,
         )
 
     actual_tool_name = tool_name or func.__name__
@@ -1293,6 +1378,9 @@ def step(
                 # An answer: only failures since the last one count.
                 unanswered = 0
                 if resp.status == CACHE_STATUS_HIT:
+                    _observe_status(
+                        on_status, "cache_hit", actual_tool_name, ctx.session_id, seq
+                    )
                     return _take_hit(
                         ctx,
                         resp,
@@ -1304,8 +1392,14 @@ def step(
                         ttl_ms,
                     )
                 elif resp.status == CACHE_STATUS_IN_PROGRESS:
+                    # Judged before the observer, so a slow one cannot turn a
+                    # fast answer into a long-wait one.
+                    at_once = _answered_at_once(sent)
+                    _observe_status(
+                        on_status, "in_progress", actual_tool_name, ctx.session_id, seq
+                    )
                     # After a wait the engine served, ask again at once.
-                    if _answered_at_once(sent):
+                    if at_once:
                         retry_s = _retry_after_s(resp)
                         logger.info(
                             "Step %s is in progress by another worker. "
@@ -1381,6 +1475,15 @@ def step(
                     break
 
             try:
+                if handle is not None:
+                    # Only an accepted grant leaves a handle. Inside this try,
+                    # so a BaseException from the observer releases the lease.
+                    _observe_status(
+                        on_status, "acquired", actual_tool_name, ctx.session_id, seq
+                    )
+                    if on_status is not None:
+                        # A slow observer may have outlived the lease.
+                        handle.check()
                 # The body sees the call's own lease. Without one (an answer
                 # this SDK does not know) it sees none, not an enclosing one,
                 # so no other lease's key is forwarded in this call's name.
@@ -1598,6 +1701,9 @@ def step(
                 # An answer: only failures since the last one count.
                 unanswered = 0
                 if resp.status == CACHE_STATUS_HIT:
+                    _observe_status(
+                        on_status, "cache_hit", actual_tool_name, ctx.session_id, seq
+                    )
                     return _take_hit(
                         ctx,
                         resp,
@@ -1609,8 +1715,14 @@ def step(
                         ttl_ms,
                     )
                 elif resp.status == CACHE_STATUS_IN_PROGRESS:
+                    # Judged before the observer, so a slow one cannot turn a
+                    # fast answer into a long-wait one.
+                    at_once = _answered_at_once(sent)
+                    _observe_status(
+                        on_status, "in_progress", actual_tool_name, ctx.session_id, seq
+                    )
                     # After a wait the engine served, ask again at once.
-                    if _answered_at_once(sent):
+                    if at_once:
                         retry_s = _retry_after_s(resp)
                         logger.info(
                             "Step %s is in progress by another worker. "
@@ -1665,6 +1777,15 @@ def step(
                     break
 
             try:
+                if handle is not None:
+                    # Only an accepted grant leaves a handle. Inside this try,
+                    # so a BaseException from the observer releases the lease.
+                    _observe_status(
+                        on_status, "acquired", actual_tool_name, ctx.session_id, seq
+                    )
+                    if on_status is not None:
+                        # A slow observer may have outlived the lease.
+                        handle.check()
                 # The body sees the call's own lease. Without one (an answer
                 # this SDK does not know) it sees none, not an enclosing one,
                 # so no other lease's key is forwarded in this call's name.
@@ -1779,12 +1900,14 @@ def tool(
     scope: IdempotencyScope = IdempotencyScope.SCOPE_SESSION_WIDE,
     shared_on: Optional[Sequence[str]] = None,
     lease_ttl_ms: Optional[int] = None,
+    on_status: Optional[Callable[[StepArbitrationEvent], Any]] = None,
 ) -> Any:
     """
     Decorator for tool steps that require idempotency tracking.
     Functionally identical to @step for now, but semantically distinct.
-    `lease_ttl_ms` is as for `step`.
+    `lease_ttl_ms` and `on_status` are as for `step`.
     """
+    _check_on_status(on_status)
     if func is None:
         return functools.partial(
             tool,
@@ -1794,6 +1917,7 @@ def tool(
             scope=scope,
             shared_on=shared_on,
             lease_ttl_ms=lease_ttl_ms,
+            on_status=on_status,
         )
     # Checked here too, so a refusal names a tool as a tool, and in the order
     # `step` checks them.
@@ -1807,4 +1931,5 @@ def tool(
         scope=scope,
         shared_on=shared_on,
         lease_ttl_ms=lease_ttl_ms,
+        on_status=on_status,
     )

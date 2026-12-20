@@ -14,7 +14,7 @@ import pytest
 
 import cellaflow.decorators
 import cellaflow.lease
-from cellaflow import current_lease, step
+from cellaflow import StepArbitrationEvent, current_lease, step
 from cellaflow.client import CellaflowClient
 from cellaflow.context import WorkflowContext
 from cellaflow.decorators import _ENGINE_WAIT_MS
@@ -673,6 +673,103 @@ def test_a_renewal_the_engine_refuses_after_a_late_grant_hands_the_lease_back(
     # Refused once, not tried again: a refusal is an answer.
     assert client.order.count("renew:7") == 1
     assert client.releases[0]["reason"] == "LEASE_UNCONFIRMED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_a_refused_late_grant_is_not_reported_and_only_the_good_one_is(
+    clocks: Clocks, asynchronous: bool
+) -> None:
+    # The engine refuses the renewal that would count grant 7, so 7 is handed
+    # back before the body and only grant 8 is reported as acquired.
+    client = WaitClient(
+        [
+            Answer(acquired(7, 750), waited_s=10.0, expires_in_ms=2900),
+            Answer(acquired(8, 750), expires_in_ms=3000),
+        ],
+        clocks,
+        refuse_renewals=lambda token: token == 7,
+    )
+    events: List[StepArbitrationEvent] = []
+
+    def observe(event: StepArbitrationEvent) -> None:
+        # Recorded in the engine's order of calls.
+        client.note(f"event:{event.status}")
+        events.append(event)
+
+    tokens: List[int] = []
+    body = body_that_checks(client, tokens)
+    with session(client).bind():
+        if asynchronous:
+
+            async def charge_card() -> str:
+                return body()
+
+            charged = await step(charge_card, lease_ttl_ms=3000, on_status=observe)()
+        else:
+            charged = step(body, lease_ttl_ms=3000, on_status=observe)()
+    assert charged == "charged"
+    assert tokens == [8]
+    assert [e.status for e in events] == ["acquired"]
+    assert [r["fencing_token"] for r in client.releases] == [7]
+    assert client.releases[0]["reason"] == "LEASE_UNCONFIRMED"
+    order = client.order
+    body_at = order.index("body")
+    assert order.index("release:7") < order.index("event:acquired") < body_at
+    assert "renew:7" not in order[body_at:]
+
+
+def _slow_in_progress_observer(
+    clocks: Clocks,
+) -> Callable[[StepArbitrationEvent], None]:
+    def observe(event: StepArbitrationEvent) -> None:
+        if event.status == "in_progress":
+            # The observer takes longer than the engine wait on the clocks the
+            # SDK reads: the answer itself had come at once.
+            clocks.advance(_ENGINE_WAIT_MS / 1000.0)
+
+    return observe
+
+
+def test_a_slow_observer_does_not_turn_a_fast_answer_into_a_long_wait(
+    clocks: Clocks, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slept: List[float] = []
+    monkeypatch.setattr(clocks, "sleep", slept.append)
+    client = WaitClient([Answer(in_progress(100)), Answer(acquired())], clocks)
+    charge = step(
+        lambda: "charged",
+        tool_name="charge_card",
+        on_status=_slow_in_progress_observer(clocks),
+    )
+    with session(client).bind():
+        assert charge() == "charged"
+    assert len(client.acquires) == 2
+    assert slept == [0.1]
+
+
+@pytest.mark.asyncio
+async def test_an_async_slow_observer_does_not_turn_a_fast_answer_into_a_long_wait(
+    clocks: Clocks, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slept: List[float] = []
+    real_sleep = asyncio.sleep
+
+    async def spy(seconds: float) -> None:
+        slept.append(seconds)
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", spy)
+    client = WaitClient([Answer(in_progress(100)), Answer(acquired())], clocks)
+
+    async def charge_card() -> str:
+        return "charged"
+
+    charge = step(charge_card, on_status=_slow_in_progress_observer(clocks))
+    with session(client).bind():
+        assert await charge() == "charged"
+    assert len(client.acquires) == 2
+    assert slept == [0.1]
 
 
 def test_confirm_grant_stops_trying_once_the_lease_could_have_lapsed() -> None:

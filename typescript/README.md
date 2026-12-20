@@ -144,6 +144,23 @@ The clock can only judge what it can see: keep `ttlMs` below the engine's maximu
 
 Inside a tool body, `currentLease()` is the tool call's lease, even when the tool is called from inside an `executionLease` block or a `taskLease` function. To pass the enclosing lease's fencing token downstream from a tool, read it before calling the tool. A cache hit never runs the body, so it never sees a lease; outside any lease, `currentLease()` throws, as before.
 
+## Observing how the engine answered a call
+
+`tool()` and `step()` accept `onStatus`, called with a `StepArbitrationEvent` (`status`, `stepName`, `sessionId`, and `sequence`, the sequence the call requested):
+
+```typescript
+const refund = tool(refundFn, {
+  toolName: "refund",
+  onStatus: ({ status, stepName }) => metrics.count(`${stepName}.${status}`),
+});
+```
+
+- `in_progress`: another worker holds the call; it can repeat while the call waits.
+- `acquired`: this call holds a confirmed lease and its body is about to run.
+- `cache_hit`: the engine returned a recorded result; the body does not run.
+
+These are engine responses only. A wait the engine absorbs shows no event, and no event says the body succeeded. Nothing is reported for a local replay, a grant that could not be confirmed and was handed back, a failed request, or an answer the SDK does not know. The callback must be synchronous, fast, and must not call tools or otherwise re-enter the SDK. A throw is ignored with a fixed warning; a returned promise is not awaited and its rejection is ignored. When `onStatus` is set, the lease is checked right after `acquired`, so a callback slow enough to outlive the lease fails the call with `LeaseLostError` before the body starts.
+
 ## Sending the call's key to the destination
 
 A process can crash after its request lands and before the result is recorded. The engine and the destination are two systems, so nothing on the engine's side can close that window: the next holder runs the tool again. The destination can, if both attempts carry the same key. Stripe, Adyen and many internal services deduplicate on an `Idempotency-Key` header; PayPal on `PayPal-Request-Id`.

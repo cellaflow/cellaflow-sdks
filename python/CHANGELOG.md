@@ -2,6 +2,23 @@
 
 All notable changes to the Cellaflow Python SDK.
 
+## Unreleased
+
+### Added
+
+- **Observe what the engine answered for a step.** `@step` and `@tool` take an optional synchronous
+  `on_status` callback, called with a `StepArbitrationEvent` (exported, a frozen dataclass with
+  `status`, `step_name`, `session_id` and `sequence`, the position the call requested). `status` is
+  `"in_progress"` when the engine says another worker holds the call (reported before any backoff),
+  `"cache_hit"` for a cached result, cached failures included (reported before the response is
+  decoded), and `"acquired"` once this call holds a confirmed, renewing lease, just before the
+  function runs. Nothing is reported for replays from history, errors, an unconfirmed grant or an
+  unknown answer. An ordinary exception from the callback is logged (without its text) and ignored, as is a logging failure; it must be synchronous (async callables are rejected, a returned coroutine is closed unawaited with a warning); after `"acquired"`
+  the lease is checked again, so a callback slow enough to lose it stops the function from running.
+  It adds no engine calls and changes no arbitration or retry behaviour.
+  Limits: a wait the engine served before returning a hit or grant is not visible, there is no
+  completion event, and a status can repeat.
+
 ## 0.13.0
 
 ### Behaviour changes

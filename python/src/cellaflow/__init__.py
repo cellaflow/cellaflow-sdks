@@ -14,6 +14,7 @@ from cellaflow.decorators import (
     FailureNotReplayableError,
     NondeterministicWorkflowError,
     ReplayDivergedError,
+    StepArbitrationEvent,
 )
 from cellaflow.idempotency import IdempotencyScope
 
@@ -44,6 +45,7 @@ __all__ = [
     "DivergentStepError",
     "NondeterministicWorkflowError",
     "ReplayDivergedError",
+    "StepArbitrationEvent",
     "FailureNotReplayableError",
     "CellaflowClient",
     "ALLOW_PLAINTEXT_KEY_ENV_VAR",
