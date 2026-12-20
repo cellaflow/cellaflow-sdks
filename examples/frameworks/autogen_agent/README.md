@@ -103,7 +103,7 @@ def dispatch_order(order_id: str, courier: str) -> str:
 ```
 
 LangGraph does not need this; it copies the context into its executor. The
-[LangGraph example](../langgraph/) next door shows that form.
+[LangGraph example](../langgraph_agent/) next door shows that form.
 
 ## What the model does
 
