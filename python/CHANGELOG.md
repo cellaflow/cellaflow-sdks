@@ -2,6 +2,16 @@
 
 All notable changes to the Cellaflow Python SDK.
 
+## Unreleased
+
+### Fixed
+
+- **A failed session start closes its client deterministically.** When `@workflow` (sync and
+  async) or `durable_tools` creates a `CellaflowClient` and `start_session` raises, the client's
+  channel is now closed explicitly before the exception propagates, rather than depending on when
+  the client is collected. The start's own exception is what the caller sees, even if closing
+  fails.
+
 ## 0.13.0
 
 ### Behaviour changes

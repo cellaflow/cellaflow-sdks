@@ -545,6 +545,25 @@ class CellaflowClient:
         self.channel.close()
 
 
+def _start_session_or_close(
+    client: CellaflowClient, **start_args: Any
+) -> service_pb2.StartSessionResponse:
+    """`client.start_session(**start_args)`, closing `client` if it raises.
+
+    For a caller that built `client` itself and has not yet handed it on, so
+    nothing else would close it. The start's own exception is what propagates,
+    even if closing fails.
+    """
+    try:
+        return client.start_session(**start_args)
+    except BaseException:
+        try:
+            client.close()
+        except Exception:
+            pass
+        raise
+
+
 def _check_request(
     agent_id: str,
     idempotency_key: str,
